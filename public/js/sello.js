@@ -1,5 +1,5 @@
 /**
- * SnapSello Insights - Tracking Script v4.0.0
+ * SnapSello Insights - Tracking Script v4.1.0
  * Secure proxy ingestion, batched, loss-resistant, non-crashing
  * Events are sent to the ingest proxy — no Tinybird credentials in client code
  */
@@ -93,6 +93,131 @@
   var detectedDevice = detectDevice(ua);
   var detectedOS = detectOS(ua);
 
+  // ----- EVENT IDS -----
+  function newEventId() {
+    try {
+      if (window.crypto && window.crypto.randomUUID) return window.crypto.randomUUID();
+    } catch(e) {}
+    var s = '';
+    for (var i = 0; i < 32; i++) s += Math.floor(Math.random() * 16).toString(16);
+    return s;
+  }
+
+  // ----- UTM CAPTURE -----
+  // Capture UTMs on first hit; persist for the session so subsequent
+  // pageviews on the same visit retain attribution.
+  var UTM_KEYS = ['utm_source','utm_medium','utm_campaign','utm_term','utm_content'];
+  var UTM_SS_KEY = 'snp_utm';
+  function captureUtms() {
+    try {
+      var qs = (location.search || '').replace(/^\?/, '');
+      if (!qs) return readUtms();
+      var params = new URLSearchParams(qs);
+      var found = {};
+      var any = false;
+      for (var i = 0; i < UTM_KEYS.length; i++) {
+        var k = UTM_KEYS[i];
+        var v = params.get(k);
+        if (v) { found[k] = String(v).slice(0, 200); any = true; }
+      }
+      if (any) {
+        try { sessionStorage.setItem(UTM_SS_KEY, JSON.stringify(found)); } catch(e) {}
+        return found;
+      }
+      return readUtms();
+    } catch(e) { return {}; }
+  }
+  function readUtms() {
+    try {
+      var raw = sessionStorage.getItem(UTM_SS_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch(e) { return {}; }
+  }
+  var capturedUtms = captureUtms();
+
+  // ----- ATTRIBUTION (first touch + last non-direct touch) -----
+  // Stored in localStorage for 30 days, matching the visitor id lifetime.
+  var ATTR_KEY = 'snp_attr';
+  var ATTR_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+  function hostOf(u) {
+    try { return new URL(u).hostname.toLowerCase().replace(/^www\./, ''); } catch (e) { return ''; }
+  }
+
+  function deriveTouch() {
+    var ref = '', path = '/';
+    try { ref = document.referrer || ''; path = location.pathname || '/'; } catch (e) {}
+    var refHost = hostOf(ref);
+    var selfHost = '';
+    try { selfHost = (location.hostname || '').toLowerCase().replace(/^www\./, ''); } catch (e) {}
+    if (refHost && (refHost === selfHost || /(^|\.)stripe\.com$/.test(refHost))) { ref = ''; refHost = ''; }
+
+    var source = capturedUtms.utm_source || refHost || 'direct';
+    var medium = capturedUtms.utm_medium || (refHost ? 'referral' : 'none');
+    return {
+      source: String(source).slice(0, 120),
+      medium: String(medium).slice(0, 120),
+      campaign: capturedUtms.utm_campaign ? String(capturedUtms.utm_campaign).slice(0, 120) : null,
+      referrer: refHost || null,
+      landing_page: String(path).slice(0, 200),
+      ts: nowMs()
+    };
+  }
+
+  function readAttr() {
+    try {
+      var raw = safeLS.get(ATTR_KEY);
+      if (!raw) return null;
+      var obj = JSON.parse(raw);
+      if (!obj || !obj.first) return null;
+      if (obj.first.ts && (nowMs() - obj.first.ts) > ATTR_TTL_MS) return null;
+      return obj;
+    } catch (e) { return null; }
+  }
+
+  var attribution = null;
+  function initAttribution() {
+    try {
+      var touch = deriveTouch();
+      var stored = readAttr();
+      var isDirect = touch.source === 'direct' && !touch.campaign;
+      var next;
+      if (!stored) {
+        next = { first: touch, last: touch };
+      } else {
+        next = { first: stored.first, last: (isDirect && stored.last) ? stored.last : touch };
+      }
+      safeLS.set(ATTR_KEY, JSON.stringify(next));
+      attribution = next;
+    } catch (e) { attribution = null; }
+  }
+
+
+
+
+  // ----- ENGAGEMENT TIME -----
+  // Accumulate ms while the tab is visible. Flushed with final event.
+  var engagementMs = 0;
+  var lastVisibleAt = (typeof document !== 'undefined' && document.visibilityState === 'visible') ? nowMs() : 0;
+  try {
+    document.addEventListener('visibilitychange', function() {
+      try {
+        var t = nowMs();
+        if (document.visibilityState === 'visible') {
+          lastVisibleAt = t;
+        } else if (lastVisibleAt) {
+          engagementMs += Math.max(0, t - lastVisibleAt);
+          lastVisibleAt = 0;
+        }
+      } catch(e) {}
+    });
+  } catch(e) {}
+  function currentEngagementMs() {
+    var total = engagementMs;
+    if (lastVisibleAt) total += Math.max(0, nowMs() - lastVisibleAt);
+    return total;
+  }
+
   // ----- UTIL -----
   var safeLS = {
     get: function(k) { try { return localStorage.getItem(k); } catch(e) { return null; } },
@@ -141,6 +266,11 @@
     return sid;
   }
 
+  // Attribution needs safeLS/nowMs, so it is initialised here.
+  initAttribution();
+
+
+
   // ----- QUEUE & BUFFER -----
   var q = [];
   var flushTimer = null;
@@ -170,12 +300,42 @@
   var currentDomain = '';
   try { currentDomain = location.hostname || ''; } catch(e) {}
 
-  function buildEvent(action) {
+  // Sanitize user-supplied goal properties: max 10 keys, primitive values,
+  // key/value length capped. Never throws into the host page.
+  function cleanGoalProps(props) {
+    try {
+      if (!props || typeof props !== 'object') return null;
+      var out = {}, n = 0;
+      for (var k in props) {
+        if (!Object.prototype.hasOwnProperty.call(props, k)) continue;
+        if (n >= 10) break;
+        var v = props[k];
+        if (v === null || v === undefined) continue;
+        var t = typeof v;
+        if (t !== 'string' && t !== 'number' && t !== 'boolean') continue;
+        out[String(k).slice(0, 40)] = t === 'string' ? v.slice(0, 120) : v;
+        n++;
+      }
+      return n ? out : null;
+    } catch(e) { return null; }
+  }
+
+  function buildEvent(action, extra) {
     var pathname = '/', href = '', ref = '';
     try { pathname = location.pathname || '/'; href = location.href || ''; ref = document.referrer || ''; } catch(e) {}
+    // Scrub payment portal referrers (Stripe checkout/billing) — not real referral sources
+    try {
+      if (ref) {
+        var refHost = new URL(ref).hostname.toLowerCase();
+        if (/(^|\.)stripe\.com$/.test(refHost)) ref = '';
+      }
+    } catch(e) {}
 
     return {
       timestamp: formatTimestamp(nowMs()),
+      // Stable unique id, generated once and kept through every retry so a
+      // redelivered batch is never stored or billed twice.
+      event_id: newEventId(),
       action: action,
       version: '1',
       visitor_id: getVisitorId(),
@@ -194,14 +354,25 @@
         language: (navigator.language || ''),
         viewport_width: (window.innerWidth || 0),
         viewport_height: (window.innerHeight || 0),
-        timezone: (function() { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch(e) { return ''; } })()
+        timezone: (function() { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch(e) { return ''; } })(),
+        utm_source: capturedUtms.utm_source || null,
+        utm_medium: capturedUtms.utm_medium || null,
+        utm_campaign: capturedUtms.utm_campaign || null,
+        utm_term: capturedUtms.utm_term || null,
+        utm_content: capturedUtms.utm_content || null,
+        engagement_ms: currentEngagementMs(),
+        attribution_first: (attribution && attribution.first) ? attribution.first : null,
+        attribution_last: (attribution && attribution.last) ? attribution.last : null,
+
+        goal_name: (extra && extra.goal_name) ? String(extra.goal_name).slice(0, 60) : null,
+        goal_properties: (extra && extra.goal_properties) ? extra.goal_properties : null
       })
     };
   }
 
-  function track(action) {
+  function track(action, extra) {
     try {
-      q.push(buildEvent(action));
+      q.push(buildEvent(action, extra));
       scheduleFlush();
     } catch(e) { /* never throw into page */ }
   }
@@ -228,8 +399,25 @@
         var el = e.target && (e.target.closest && (e.target.closest('[data-snp-goal]') || e.target.closest('a')));
         if (!el) return;
 
+        // One click = one billable event. The click id lets the server drop
+        // the outbound half when the same click already fired a named goal.
+        var clickId = newEventId();
+
         if (el.dataset && el.dataset.snpGoal) {
-          track('custom');
+          // data-snp-goal="signup" names the goal (bare attribute still works),
+          // data-snp-goal-plan="pro" becomes a goal property { plan: 'pro' }.
+          var gName = String(el.dataset.snpGoal || '').trim();
+          var gProps = {};
+          try {
+            for (var dk in el.dataset) {
+              if (dk === 'snpGoal') continue;
+              if (dk.indexOf('snpGoal') !== 0) continue;
+              var propKey = dk.slice(7);
+              propKey = propKey.charAt(0).toLowerCase() + propKey.slice(1);
+              if (propKey) gProps[propKey] = el.dataset[dk];
+            }
+          } catch(e) {}
+          track('goal', { goal_name: gName || 'unnamed', goal_properties: cleanGoalProps(gProps), click_id: clickId });
         }
 
         if (el.tagName === 'A' && el.href) {
@@ -237,7 +425,7 @@
             var link = new URL(el.href, location.href);
             if (link.protocol === 'http:' || link.protocol === 'https:') {
               if (rootDomain(link.hostname) !== rootDomain(location.hostname)) {
-                track('custom');
+                track('outbound', { click_id: clickId });
               }
             }
           } catch(e) {}
@@ -247,17 +435,39 @@
   } catch(e) { /* ignore */ }
 
   // Engagement ping at 30s
-  try { setTimeout(function() { track('custom'); }, 30000); } catch(e) {}
+  try { setTimeout(function() { track('engagement'); }, 30000); } catch(e) {}
 
   // Public API (backward compatible)
-  function loom(method, data) {
+  // snapsello('pageview')
+  // snapsello('goal', 'signup', { plan: 'pro' })   -- explicit form
+  // snapsello('signup', { plan: 'pro' })           -- shorthand: any unknown
+  //                                                   method name is a goal
+  function loom(method, data, extraProps) {
     try {
-      if (method === 'pageview') trackPageview();
-      else if (method === 'identify' && data) track('custom');
-      else if (method === 'custom' && data) track('custom');
+      if (method === 'pageview') { trackPageview(); return; }
+      if (method === 'goal') {
+        track('goal', {
+          goal_name: (typeof data === 'string' && data.trim()) ? data.trim() : 'unnamed',
+          goal_properties: cleanGoalProps(typeof data === 'string' ? extraProps : data)
+        });
+        return;
+      }
+      if (method === 'identify' || method === 'custom') { track('custom'); return; }
+      if (typeof method === 'string' && method.trim()) {
+        track('goal', { goal_name: method.trim(), goal_properties: cleanGoalProps(data) });
+      }
     } catch(e) {}
   }
+  // Attach the visitor id at checkout so revenue can be attributed:
+  //   window.snapsello.visitorId()  ->  the persistent visitor id
+  //   window.snapsello.attribution() -> { first, last } touch snapshots
+  try {
+    loom.visitorId = function() { try { return getVisitorId(); } catch(e) { return null; } };
+    loom.sessionId = function() { try { return getSessionId(); } catch(e) { return null; } };
+    loom.attribution = function() { return attribution; };
+  } catch(e) {}
   try { window.empirebeam = window.sello = window.snapsello = loom; } catch(e) {}
+
 
   // ----- FLUSH LOGIC -----
   function scheduleFlush() {
@@ -267,11 +477,10 @@
     } catch(e) {}
   }
 
-  function sendBatch(reason) {
-    if (!q.length) return;
+  // Server rejects anything over 64KB, so never send more than 56KB per request.
+  var MAX_REQUEST_BYTES = 56 * 1024;
 
-    var batch = q.splice(0, q.length);
-
+  function sendChunk(batch, reason) {
     try {
       // NDJSON format for the ingest proxy
       var ndjson = batch.map(function(evt) { return JSON.stringify(evt); }).join('\n');
@@ -316,6 +525,27 @@
     } catch(e) {
       saveBuffer(loadBuffer().concat(batch));
     }
+  }
+
+  function sendBatch(reason) {
+    if (!q.length) return;
+
+    var batch = q.splice(0, q.length);
+    var chunk = [];
+    var size = 0;
+    for (var i = 0; i < batch.length; i++) {
+      var line = '';
+      try { line = JSON.stringify(batch[i]); } catch(e) { continue; }
+      if (line.length > MAX_REQUEST_BYTES) continue; // single oversized event: drop
+      if (size + line.length + 1 > MAX_REQUEST_BYTES && chunk.length) {
+        sendChunk(chunk, reason);
+        chunk = [];
+        size = 0;
+      }
+      chunk.push(batch[i]);
+      size += line.length + 1;
+    }
+    if (chunk.length) sendChunk(chunk, reason);
   }
 
   // Final flushes
